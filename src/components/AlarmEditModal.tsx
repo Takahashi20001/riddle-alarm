@@ -125,6 +125,7 @@ export const AlarmEditModal: React.FC<Props> = ({ alarm, onClose, onSave }) => {
             <option value="classic">クラシック (Classic)</option>
             <option value="gentle">ジェントル (Gentle)</option>
             <option value="urgent">アージェント (Urgent)</option>
+            <option value="power">パワーサイレン (Power)</option>
           </select>
         </div>
 

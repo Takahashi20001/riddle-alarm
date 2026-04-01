@@ -1,89 +1,166 @@
+const SOUND_FILES: Record<string, string> = {
+  classic: '/sounds/classic-alarm.wav',
+  gentle: '/sounds/gentle-alarm.wav',
+  urgent: '/sounds/urgent-alarm.wav',
+  power: '/sounds/power-alarm.wav',
+};
+
+const SOUND_VOLUMES: Record<string, number> = {
+  classic: 0.95,
+  gentle: 0.75,
+  urgent: 1,
+  power: 1,
+};
+
 export class SynthAlarm {
   ctx: AudioContext | null = null;
   gain: GainNode | null = null;
-  interval: number | null = null;
-  
+  compressor: DynamicsCompressorNode | null = null;
+  buffers = new Map<string, AudioBuffer>();
+  currentSource: AudioBufferSourceNode | null = null;
+  fallbackInterval: number | null = null;
+  preloadPromise: Promise<void> | null = null;
+  requestId = 0;
+
   preload() {
+    if (!this.preloadPromise) {
+      this.preloadPromise = this.initialize();
+    }
+
+    if (this.ctx?.state === 'suspended') {
+      void this.ctx.resume();
+    }
+
+    return this.preloadPromise;
+  }
+
+  private async initialize() {
     if (!this.ctx) {
       const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
       this.ctx = new AudioContextClass();
+
+      this.compressor = this.ctx.createDynamicsCompressor();
+      this.compressor.threshold.value = -20;
+      this.compressor.knee.value = 14;
+      this.compressor.ratio.value = 12;
+      this.compressor.attack.value = 0.003;
+      this.compressor.release.value = 0.18;
+
+      this.gain = this.ctx.createGain();
+      this.gain.gain.value = 1;
+
+      this.gain.connect(this.compressor);
+      this.compressor.connect(this.ctx.destination);
     }
-    if (this.ctx.state === 'suspended') {
-      this.ctx.resume();
-    }
-  }
-  
-  start(soundType: string = 'classic') {
-    this.preload();
-    if (this.interval || !this.ctx) return;
-    
-    this.gain = this.ctx.createGain();
-    this.gain.connect(this.ctx.destination);
-    this.gain.gain.value = 0.5;
-    
-    this.playBeep(soundType);
-    this.interval = window.setInterval(() => this.playBeep(soundType), 1000);
+
+    await Promise.all(
+      Object.entries(SOUND_FILES).map(async ([soundType, filePath]) => {
+        if (!this.ctx || this.buffers.has(soundType)) return;
+
+        const response = await fetch(filePath);
+        if (!response.ok) {
+          throw new Error(`Failed to load alarm audio: ${filePath}`);
+        }
+
+        const data = await response.arrayBuffer();
+        const buffer = await this.ctx.decodeAudioData(data.slice(0));
+        this.buffers.set(soundType, buffer);
+      }),
+    );
   }
 
-  private playBeep(soundType: string) {
+  start(soundType: string = 'classic') {
+    const requestId = ++this.requestId;
+    this.stopSources();
+    void this.preload()
+      .then(() => {
+        if (requestId !== this.requestId || !this.ctx || !this.gain) return;
+
+        const buffer = this.buffers.get(soundType) || this.buffers.get('classic');
+        if (!buffer) {
+          this.startFallback(soundType);
+          return;
+        }
+
+        if (this.ctx.state === 'suspended') {
+          void this.ctx.resume();
+        }
+
+        const source = this.ctx.createBufferSource();
+        source.buffer = buffer;
+        source.loop = true;
+        source.connect(this.gain);
+
+        this.gain.gain.cancelScheduledValues(this.ctx.currentTime);
+        this.gain.gain.setValueAtTime(0.0001, this.ctx.currentTime);
+        this.gain.gain.exponentialRampToValueAtTime(
+          SOUND_VOLUMES[soundType] ?? SOUND_VOLUMES.classic,
+          this.ctx.currentTime + 0.08,
+        );
+
+        source.start();
+        this.currentSource = source;
+      })
+      .catch(() => {
+        if (requestId === this.requestId) {
+          this.startFallback(soundType);
+        }
+      });
+  }
+
+  private startFallback(soundType: string) {
+    if (!this.ctx || !this.gain || this.fallbackInterval) return;
+
+    this.playFallback(soundType);
+    this.fallbackInterval = window.setInterval(() => this.playFallback(soundType), 900);
+  }
+
+  private playFallback(soundType: string) {
     if (!this.ctx || !this.gain) return;
+
     const now = this.ctx.currentTime;
-    
-    if (soundType === 'gentle') {
-      const osc = this.ctx.createOscillator();
-      const beepGain = this.ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(440, now);
-      beepGain.gain.setValueAtTime(0, now);
-      beepGain.gain.linearRampToValueAtTime(0.4, now + 0.4);
-      beepGain.gain.linearRampToValueAtTime(0, now + 0.8);
-      osc.connect(beepGain);
-      beepGain.connect(this.gain);
-      osc.start(now);
-      osc.stop(now + 0.9);
-    } else if (soundType === 'urgent') {
-      for (let i = 0; i < 4; i++) {
-        const osc = this.ctx.createOscillator();
-        const beepGain = this.ctx.createGain();
-        osc.type = 'sawtooth';
-        osc.frequency.setValueAtTime(1000, now + i * 0.1);
-        beepGain.gain.setValueAtTime(0, now + i * 0.1);
-        beepGain.gain.linearRampToValueAtTime(0.2, now + i * 0.1 + 0.02);
-        beepGain.gain.linearRampToValueAtTime(0, now + i * 0.1 + 0.08);
-        osc.connect(beepGain);
-        beepGain.connect(this.gain);
-        osc.start(now + i * 0.1);
-        osc.stop(now + i * 0.1 + 0.1);
-      }
-    } else {
-      // Classic
-      for (let i = 0; i < 3; i++) {
-        const osc = this.ctx.createOscillator();
-        const beepGain = this.ctx.createGain();
-        osc.type = 'square';
-        osc.frequency.setValueAtTime(880, now + i * 0.15); // A5 note
-        osc.frequency.exponentialRampToValueAtTime(440, now + i * 0.15 + 0.1);
-        beepGain.gain.setValueAtTime(0, now + i * 0.15);
-        beepGain.gain.linearRampToValueAtTime(0.3, now + i * 0.15 + 0.02);
-        beepGain.gain.linearRampToValueAtTime(0, now + i * 0.15 + 0.12);
-        osc.connect(beepGain);
-        beepGain.connect(this.gain);
-        osc.start(now + i * 0.15);
-        osc.stop(now + i * 0.15 + 0.15);
-      }
+    const freq = soundType === 'gentle' ? 659.25 : soundType === 'power' ? 880 : soundType === 'urgent' ? 1320 : 990;
+    const osc = this.ctx.createOscillator();
+    const oscGain = this.ctx.createGain();
+
+    osc.type = soundType === 'gentle' ? 'triangle' : 'sawtooth';
+    osc.frequency.setValueAtTime(freq, now);
+    osc.frequency.exponentialRampToValueAtTime(freq * 0.65, now + 0.35);
+
+    oscGain.gain.setValueAtTime(0.0001, now);
+    oscGain.gain.exponentialRampToValueAtTime(0.22, now + 0.02);
+    oscGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.36);
+
+    osc.connect(oscGain);
+    oscGain.connect(this.gain);
+
+    osc.start(now);
+    osc.stop(now + 0.38);
+  }
+
+  private stopSources() {
+    if (this.currentSource) {
+      this.currentSource.stop();
+      this.currentSource.disconnect();
+      this.currentSource = null;
+    }
+
+    if (this.fallbackInterval) {
+      clearInterval(this.fallbackInterval);
+      this.fallbackInterval = null;
     }
   }
 
   stop() {
-    if (this.interval) {
-      clearInterval(this.interval);
-      this.interval = null;
+    this.requestId += 1;
+    this.stopSources();
+
+    if (this.ctx && this.gain) {
+      const now = this.ctx.currentTime;
+      this.gain.gain.cancelScheduledValues(now);
+      this.gain.gain.setValueAtTime(Math.max(this.gain.gain.value, 0.0001), now);
+      this.gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.06);
     }
-    if (this.ctx) {
-      this.ctx.close();
-      this.ctx = null;
-    }
-    this.gain = null;
   }
 }
 
